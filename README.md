@@ -155,6 +155,7 @@ Wrapbox.run(class_name, method_name, args,
   retry_interval_multiplier: 2, # Available only for ECS runner.
   max_retry_interval: 120, # Available only for ECS runner.
   execution_retry: 0, # Available only for ECS runner.
+  wait_task_stopped: true, # Available only for ECS runner. If false, return as soon as the main container exits with code 0 instead of waiting until the task is STOPPED.
   keep_container: nil, # Available only for Docker runner. The "keep_container" value in the configuration is used if it is nil.
 )
 ```
@@ -181,6 +182,7 @@ Wrapbox.run_cmd(*cmd,
   retry_interval_multiplier: 2, # Available only for ECS runner.
   max_retry_interval: 120, # Available only for ECS runner.
   execution_retry: 0, # Available only for ECS runner.
+  wait_task_stopped: true, # Available only for ECS runner. If false, return as soon as the main container exits with code 0 instead of waiting until the task is STOPPED.
   keep_container: nil, # Available only for Docker runner. The "keep_container" value in the configuration is used if it is nil.
 )
 ```

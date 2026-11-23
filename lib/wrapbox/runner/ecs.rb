@@ -135,9 +135,10 @@ module Wrapbox
           :retry_interval,
           :retry_interval_multiplier,
           :max_retry_interval,
-          :execution_retry
+          :execution_retry,
+          :wait_task_stopped
 
-        def initialize(environments: [], timeout: 3600 * 24, launch_timeout: 60 * 10, launch_retry: 10, retry_interval: 1, retry_interval_multiplier: 2, max_retry_interval: 120, execution_retry: 0)
+        def initialize(environments: [], timeout: 3600 * 24, launch_timeout: 60 * 10, launch_retry: 10, retry_interval: 1, retry_interval_multiplier: 2, max_retry_interval: 120, execution_retry: 0, wait_task_stopped: true)
           b = binding
           method(:initialize).parameters.each do |param|
             instance_variable_set("@#{param[1]}", b.local_variable_get(param[1]))
@@ -235,14 +236,21 @@ module Wrapbox
 
           @logger.info("#{log_prefix}Launch Task: #{task.task_arn}")
 
-          wait_task_stopped(task.task_arn, parameter.timeout)
+          described_task = wait_task_stopped(task.task_arn, parameter.timeout) do |t|
+            !parameter.wait_task_stopped && main_container_succeeded?(t)
+          end
 
-          @logger.info("#{log_prefix}Stop Task: #{task.task_arn}")
+          if described_task.last_status == "STOPPED"
+            @logger.info("#{log_prefix}Stop Task: #{task.task_arn}")
 
-          # Avoid container exit code fetch miss
-          sleep WAIT_DELAY
+            # Avoid container exit code fetch miss
+            sleep WAIT_DELAY
 
-          task_status = fetch_task_status(task.task_arn)
+            task_status = fetch_task_status(task.task_arn)
+          else
+            @logger.info("#{log_prefix}Main Container Exited: #{task.task_arn}")
+            task_status = build_task_status(described_task)
+          end
 
           # If exit_code is nil, Container is force killed or ECS failed to launch Container by Irregular situation
           error_message = build_error_message(task_definition_name, task.task_arn, task_status)
@@ -395,8 +403,8 @@ module Wrapbox
         @task_waiter.wait_task_running(task_arn, timeout: launch_timeout)
       end
 
-      def wait_task_stopped(task_arn, execution_timeout)
-        @task_waiter.wait_task_stopped(task_arn, timeout: execution_timeout)
+      def wait_task_stopped(task_arn, execution_timeout, &finished)
+        @task_waiter.wait_task_stopped(task_arn, timeout: execution_timeout, &finished)
       rescue Wrapbox::Runner::Ecs::TaskWaiter::WaitTimeout
         client.stop_task({
           cluster: @cluster,
@@ -406,8 +414,18 @@ module Wrapbox
         raise ExecutionTimeout, "Task #{task_definition_name} is timeout. task=#{task_arn}, timeout=#{execution_timeout}"
       end
 
+      # Only a successful exit of the main container ends the wait early. Failures and
+      # interruptions wait for STOPPED so that stopped_reason is available for retries.
+      def main_container_succeeded?(task)
+        container = task.containers.find { |c| c.name == main_container_name }
+        container&.exit_code == 0 && (task.stop_code.nil? || task.stop_code == "EssentialContainerExited")
+      end
+
       def fetch_task_status(task_arn)
-        task = client.describe_tasks(cluster: @cluster, tasks: [task_arn]).tasks[0]
+        build_task_status(client.describe_tasks(cluster: @cluster, tasks: [task_arn]).tasks[0])
+      end
+
+      def build_task_status(task)
         container = task.containers.find { |c| c.name == main_container_name }
         {
           last_status: task.last_status,
@@ -575,6 +593,7 @@ module Wrapbox
         method_option :launch_retry, type: :numeric
         method_option :execution_retry, type: :numeric
         method_option :max_retry_interval, type: :numeric
+        method_option :wait_task_stopped, type: :boolean, default: true, desc: "Wait until the ECS Task is STOPPED. With --no-wait-task-stopped, return as soon as the main container exits with code 0"
         method_option :ignore_signal, type: :boolean, default: false, desc: "Even if receive a signal (like TERM, INT, QUIT), ECS Tasks continue running"
         method_option :tags, type: :string, aliases: "-t", repeatable: true
         method_option :propagate_tags, type: :string, enum: ["TASK_DEFINITION", "SERVICE"]
@@ -599,6 +618,7 @@ module Wrapbox
             launch_retry: options[:launch_retry],
             execution_retry: options[:execution_retry],
             max_retry_interval: options[:max_retry_interval],
+            wait_task_stopped: options[:wait_task_stopped],
             ignore_signal: options[:ignore_signal],
             tags: tags,
             propagate_tags: options[:propagate_tags],
