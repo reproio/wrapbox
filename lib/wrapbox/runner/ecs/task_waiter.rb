@@ -88,15 +88,16 @@ module Wrapbox
                 begin
                   @task_arn_to_described_result.keys.each_slice(MAX_DESCRIBABLE_TASK_COUNT) do |task_arns|
                     resp = ecs_client.describe_tasks(cluster: @cluster, tasks: task_arns)
+                    task_arns_by_id = task_arns.group_by { |a| task_id(a) }
                     resp.tasks.each do |task|
-                      @task_arn_to_described_result[task.task_arn] = { task: task }
+                      task_arns_by_id.fetch(task_id(task.task_arn), []).each do |task_arn|
+                        @task_arn_to_described_result[task_arn] = { task: task }
+                      end
                     end
                     resp.failures.each do |failure|
-                      # failure.arn is like "arn:aws:ecs:<region>:<account-id>:task/<task-id>"
-                      # even if task_arn is like "arn:aws:ecs:<region>:<account-id>:task/<cluster>/<task-id>"
-                      prefix, suffix = failure.arn.split("/")
-                      task_arn = task_arns.find { |a| a.start_with?(prefix) && a.end_with?(suffix) }
-                      @task_arn_to_described_result[task_arn || failure.arn] = { failure: failure }
+                      task_arns_by_id.fetch(task_id(failure.arn), []).each do |task_arn|
+                        @task_arn_to_described_result[task_arn] = { failure: failure }
+                      end
                     end
                   end
 
@@ -109,6 +110,13 @@ module Wrapbox
 
             sleep interval
           end
+        end
+
+        # An ARN in a DescribeTasks response may omit the cluster segment
+        # ("arn:aws:ecs:<region>:<account-id>:task/<task-id>") even when the requested ARN includes it
+        # ("arn:aws:ecs:<region>:<account-id>:task/<cluster>/<task-id>"), so results are matched by task ID.
+        def task_id(arn)
+          arn.split("/").last if arn
         end
 
         def ecs_client
