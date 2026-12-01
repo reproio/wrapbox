@@ -10,6 +10,8 @@ describe Wrapbox::Runner::Ecs do
       task_definition: { task_definition_name: "task_def:1", main_container_name: "main" },
     )
   end
+  # nil means that the essential parameter is omitted in the task definition
+  let(:main_container_essential) { nil }
 
   def described_task(last_status:, exit_code: nil, stop_code: nil, stopped_reason: nil)
     {
@@ -28,7 +30,15 @@ describe Wrapbox::Runner::Ecs do
     stub_const("#{described_class}::WAIT_DELAY", 0.01)
     allow(Aws::ECS::Client).to receive(:new).and_return(ecs_client)
     allow(Wrapbox.logger).to receive(:info)
-    ecs_client.stub_responses(:describe_task_definition, { task_definition: { task_definition_arn: "arn:aws:ecs:ap-northeast-1:1234:task-definition/task_def:1" } })
+    ecs_client.stub_responses(:describe_task_definition, {
+      task_definition: {
+        task_definition_arn: "arn:aws:ecs:ap-northeast-1:1234:task-definition/task_def:1",
+        container_definitions: [
+          { name: "main", essential: main_container_essential },
+          { name: "sidecar", essential: true },
+        ],
+      },
+    })
     ecs_client.stub_responses(:run_task, { tasks: [{ task_arn: task_arn }], failures: [] })
     ecs_client.stub_responses(:describe_tasks, responses.map { |task| { tasks: [task], failures: [] } })
   end
@@ -65,14 +75,31 @@ describe Wrapbox::Runner::Ecs do
         ]
       end
 
-      it "waits for STOPPED" do
-        expect(runner.run_cmd(["echo"], wait_task_stopped: false)).to eq true
-        expect(Wrapbox.logger).to have_received(:info).with(/Stop Task: #{task_arn}/)
-        expect(Wrapbox.logger).not_to have_received(:info).with(/Main Container Exited/)
+      [nil, true].each do |essential|
+        context "and the main container's essential parameter is #{essential.inspect}" do
+          let(:main_container_essential) { essential }
+
+          it "returns without waiting for STOPPED" do
+            expect(runner.run_cmd(["echo"], wait_task_stopped: false)).to eq true
+            expect(Wrapbox.logger).to have_received(:info).with(/Main Container Exited: #{task_arn}/)
+            expect(Wrapbox.logger).not_to have_received(:info).with(/Stop Task/)
+          end
+        end
+      end
+
+      context "and the main container is not essential" do
+        let(:main_container_essential) { false }
+
+        it "waits for STOPPED" do
+          expect(runner.run_cmd(["echo"], wait_task_stopped: false)).to eq true
+          expect(Wrapbox.logger).to have_received(:info).with(/Stop Task: #{task_arn}/)
+          expect(Wrapbox.logger).not_to have_received(:info).with(/Main Container Exited/)
+        end
       end
     end
 
-    context "when the task keeps running after the main container exits with 0" do
+    context "when the task keeps running after the non-essential main container exits with 0" do
+      let(:main_container_essential) { false }
       let(:responses) do
         [
           described_task(last_status: "RUNNING"),
