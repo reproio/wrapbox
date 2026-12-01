@@ -135,9 +135,10 @@ module Wrapbox
           :retry_interval,
           :retry_interval_multiplier,
           :max_retry_interval,
-          :execution_retry
+          :execution_retry,
+          :wait_task_stopped
 
-        def initialize(environments: [], timeout: 3600 * 24, launch_timeout: 60 * 10, launch_retry: 10, retry_interval: 1, retry_interval_multiplier: 2, max_retry_interval: 120, execution_retry: 0)
+        def initialize(environments: [], timeout: 3600 * 24, launch_timeout: 60 * 10, launch_retry: 10, retry_interval: 1, retry_interval_multiplier: 2, max_retry_interval: 120, execution_retry: 0, wait_task_stopped: true)
           b = binding
           method(:initialize).parameters.each do |param|
             instance_variable_set("@#{param[1]}", b.local_variable_get(param[1]))
@@ -169,7 +170,7 @@ module Wrapbox
           Thread.new { @instance_manager.start_preparing_instances(1) }
         end
 
-        run_task(task_definition.task_definition_arn, ["bundle", "exec", "rake", "wrapbox:run"], envs, parameter)
+        run_task(task_definition, ["bundle", "exec", "rake", "wrapbox:run"], envs, parameter)
       ensure
         @instance_manager&.terminate_all_instances
       end
@@ -190,7 +191,7 @@ module Wrapbox
           ths << Thread.new(cmd, idx) do |c, i|
             Thread.current[:cmd_index] = i
             envs = (parameters[:environments] || []) + [{name: "WRAPBOX_CMD_INDEX", value: i.to_s}]
-            run_task(task_definition.task_definition_arn, c&.shellsplit, envs, parameter)
+            run_task(task_definition, c&.shellsplit, envs, parameter)
           end
         end
         ThreadsWait.all_waits(ths)
@@ -225,24 +226,35 @@ module Wrapbox
         !!@task_definition_info
       end
 
-      def run_task(task_definition_arn, command, environments, parameter)
+      def run_task(task_definition, command, environments, parameter)
         execution_try_count = 0
+        main_container_essential = main_container_essential?(task_definition)
 
         ec2_instance_id = @instance_manager&.pop_ec2_instance_id
         begin
-          task = create_task(task_definition_arn, command, environments, parameter, ec2_instance_id)
+          task = create_task(task_definition.task_definition_arn, command, environments, parameter, ec2_instance_id)
           return unless task # only Task creation aborted by SignalException
 
           @logger.info("#{log_prefix}Launch Task: #{task.task_arn}")
 
-          wait_task_stopped(task.task_arn, parameter.timeout)
+          # A launched EC2 instance is terminated right after run_task returns, so the task must
+          # reach STOPPED before that to let ECS stop the remaining containers.
+          return_on_main_container_exit = !parameter.wait_task_stopped && @instance_manager.nil?
+          described_task = wait_task_stopped(task.task_arn, parameter.timeout) do |t|
+            return_on_main_container_exit && main_container_succeeded?(t, main_container_essential)
+          end
 
-          @logger.info("#{log_prefix}Stop Task: #{task.task_arn}")
+          if described_task.last_status == "STOPPED"
+            @logger.info("#{log_prefix}Stop Task: #{task.task_arn}")
 
-          # Avoid container exit code fetch miss
-          sleep WAIT_DELAY
+            # Avoid container exit code fetch miss
+            sleep WAIT_DELAY
 
-          task_status = fetch_task_status(task.task_arn)
+            task_status = fetch_task_status(task.task_arn)
+          else
+            @logger.info("#{log_prefix}Main Container Exited: #{task.task_arn}")
+            task_status = build_task_status(described_task)
+          end
 
           # If exit_code is nil, Container is force killed or ECS failed to launch Container by Irregular situation
           error_message = build_error_message(task_definition_name, task.task_arn, task_status)
@@ -395,8 +407,8 @@ module Wrapbox
         @task_waiter.wait_task_running(task_arn, timeout: launch_timeout)
       end
 
-      def wait_task_stopped(task_arn, execution_timeout)
-        @task_waiter.wait_task_stopped(task_arn, timeout: execution_timeout)
+      def wait_task_stopped(task_arn, execution_timeout, &finished)
+        @task_waiter.wait_task_stopped(task_arn, timeout: execution_timeout, &finished)
       rescue Wrapbox::Runner::Ecs::TaskWaiter::WaitTimeout
         client.stop_task({
           cluster: @cluster,
@@ -406,8 +418,30 @@ module Wrapbox
         raise ExecutionTimeout, "Task #{task_definition_name} is timeout. task=#{task_arn}, timeout=#{execution_timeout}"
       end
 
+      # Only a successful exit of the main container ends the wait early, and only when ECS stops
+      # the task because of it. ECS stops the whole task when an essential container exits, but
+      # it can set the stop code some seconds after the exit code becomes visible, so a missing
+      # stop code is accepted only for an essential main container. Failures and interruptions
+      # wait for STOPPED so that stopped_reason is available for retries, and a task that ECS is
+      # not stopping is left to the execution timeout.
+      def main_container_succeeded?(task, main_container_essential)
+        container = task.containers.find { |c| c.name == main_container_name }
+        return false unless container&.exit_code == 0
+
+        task.stop_code == "EssentialContainerExited" || (main_container_essential && task.stop_code.nil?)
+      end
+
+      # ECS treats a container whose essential parameter is omitted as essential.
+      def main_container_essential?(task_definition)
+        definition = task_definition.container_definitions.find { |d| d.name == main_container_name }
+        !definition.nil? && definition.essential != false
+      end
+
       def fetch_task_status(task_arn)
-        task = client.describe_tasks(cluster: @cluster, tasks: [task_arn]).tasks[0]
+        build_task_status(client.describe_tasks(cluster: @cluster, tasks: [task_arn]).tasks[0])
+      end
+
+      def build_task_status(task)
         container = task.containers.find { |c| c.name == main_container_name }
         {
           last_status: task.last_status,
@@ -575,6 +609,7 @@ module Wrapbox
         method_option :launch_retry, type: :numeric
         method_option :execution_retry, type: :numeric
         method_option :max_retry_interval, type: :numeric
+        method_option :wait_task_stopped, type: :boolean, default: true, desc: "Wait until the ECS Task is STOPPED. With --no-wait-task-stopped, return as soon as the main container exits with code 0 when ECS is going to stop the task because of it (ignored when launch_instances is configured)"
         method_option :ignore_signal, type: :boolean, default: false, desc: "Even if receive a signal (like TERM, INT, QUIT), ECS Tasks continue running"
         method_option :tags, type: :string, aliases: "-t", repeatable: true
         method_option :propagate_tags, type: :string, enum: ["TASK_DEFINITION", "SERVICE"]
@@ -599,6 +634,7 @@ module Wrapbox
             launch_retry: options[:launch_retry],
             execution_retry: options[:execution_retry],
             max_retry_interval: options[:max_retry_interval],
+            wait_task_stopped: options[:wait_task_stopped],
             ignore_signal: options[:ignore_signal],
             tags: tags,
             propagate_tags: options[:propagate_tags],

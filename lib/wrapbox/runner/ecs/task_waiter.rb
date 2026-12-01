@@ -45,8 +45,9 @@ module Wrapbox
           raise WaitTimeout
         end
 
+        # Returns early when the block returns true for the described task.
         # @return Aws::ECS::Types::Task
-        def wait_task_stopped(task_arn, timeout: 0)
+        def wait_task_stopped(task_arn, timeout: 0, &finished)
           Timeout.timeout(timeout) do
             result = nil
             loop do
@@ -60,7 +61,7 @@ module Wrapbox
                 end
               end
 
-              return result[:task] if result[:task].last_status == "STOPPED"
+              return result[:task] if result[:task].last_status == "STOPPED" || finished&.call(result[:task])
             end
           end
         rescue Timeout::Error

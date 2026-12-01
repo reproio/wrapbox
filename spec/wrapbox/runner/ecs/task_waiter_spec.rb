@@ -91,6 +91,18 @@ describe Wrapbox::Runner::Ecs::TaskWaiter do
       expect(waiter.instance_variable_get(:@task_arn_to_described_result)).to be_empty
     end
 
+    it "returns before the task stops when the block returns true" do
+      ecs_client.stub_responses(:describe_tasks, {
+        tasks: [
+          { task_arn: stopped_task_arn, last_status: "DEPROVISIONING" },
+        ],
+        failures: []
+      })
+
+      task = waiter.wait_task_stopped(stopped_task_arn, timeout: 1) { |t| t.last_status == "DEPROVISIONING" }
+      expect(task.last_status).to eq "DEPROVISIONING"
+    end
+
     it { expect { waiter.wait_task_stopped(stopped_task_arn, timeout: 0.01) }.to raise_error(described_class::WaitTimeout) }
   end
 end

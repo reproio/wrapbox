@@ -57,31 +57,34 @@ module Wrapbox
         @max_timestamp = ((Time.now.to_f - 120) * 1000).round
 
         until @stop do
-          filter_log_opts[:start_time] = @max_timestamp + 1
-          begin
-            client.filter_log_events(filter_log_opts).each do |r|
-              r.events.each do |ev|
-                next if @displayed_event_ids.member?(ev.event_id)
-                display_message(ev)
-                @displayed_event_ids[ev.event_id] = ev.timestamp
-                @max_timestamp = ev.timestamp if @max_timestamp < ev.timestamp
-              end
-            end
-
-            @displayed_event_ids.each do |event_id, ts|
-              if ts < (Time.now.to_f - 600) * 1000
-                @displayed_event_ids.delete(event_id)
-              end
-            end
-          rescue Aws::CloudWatchLogs::Errors::ResourceNotFoundException
-            # Ignore the error because it is an error like "The specified log stream does not exist.",
-            # which occurs when the log stream hasn't been created yet, that is, the task hasn't started yet.
-          rescue Aws::CloudWatchLogs::Errors::ThrottlingException
-            Wrapbox.logger.warn("Failed to fetch logs due to Aws::CloudWatchLogs::Errors::ThrottlingException")
-          end
-
+          fetch_and_display(filter_log_opts)
           sleep @delay
         end
+        # Display the events that were delivered after the last fetch in the loop
+        fetch_and_display(filter_log_opts)
+      end
+
+      def fetch_and_display(filter_log_opts)
+        filter_log_opts[:start_time] = @max_timestamp + 1
+        client.filter_log_events(filter_log_opts).each do |r|
+          r.events.each do |ev|
+            next if @displayed_event_ids.member?(ev.event_id)
+            display_message(ev)
+            @displayed_event_ids[ev.event_id] = ev.timestamp
+            @max_timestamp = ev.timestamp if @max_timestamp < ev.timestamp
+          end
+        end
+
+        @displayed_event_ids.each do |event_id, ts|
+          if ts < (Time.now.to_f - 600) * 1000
+            @displayed_event_ids.delete(event_id)
+          end
+        end
+      rescue Aws::CloudWatchLogs::Errors::ResourceNotFoundException
+        # Ignore the error because it is an error like "The specified log stream does not exist.",
+        # which occurs when the log stream hasn't been created yet, that is, the task hasn't started yet.
+      rescue Aws::CloudWatchLogs::Errors::ThrottlingException
+        Wrapbox.logger.warn("Failed to fetch logs due to Aws::CloudWatchLogs::Errors::ThrottlingException")
       end
 
       COLOR_ESCAPE_SEQUENCES = [33, 31, 32, 34, 35, 36]
