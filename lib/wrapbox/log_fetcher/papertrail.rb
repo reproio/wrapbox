@@ -63,11 +63,17 @@ module Wrapbox
         search_query = ::Papertrail::SearchQuery.new(connection, @query, query_options)
 
         until @stop do
-          search_query.next_results_page.events.each do |event|
-            next if event.received_at < @started_at
-            papertrail.display_result(event)
-          end
+          display_new_events(papertrail, search_query)
           sleep @delay
+        end
+        # Display the events that were delivered after the last fetch in the loop
+        display_new_events(papertrail, search_query)
+      end
+
+      def display_new_events(papertrail, search_query)
+        search_query.next_results_page.events.each do |event|
+          next if event.received_at < @started_at
+          papertrail.display_result(event)
         end
       end
     end

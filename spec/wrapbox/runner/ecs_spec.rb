@@ -56,7 +56,7 @@ describe Wrapbox::Runner::Ecs do
       end
     end
 
-    context "when the main container exits with 0 while the task is still RUNNING" do
+    context "when the main container exits with 0 before the task gets a stop code" do
       let(:responses) do
         [
           described_task(last_status: "RUNNING"),
@@ -65,9 +65,63 @@ describe Wrapbox::Runner::Ecs do
         ]
       end
 
-      it "returns without waiting for STOPPED" do
+      it "waits for STOPPED" do
         expect(runner.run_cmd(["echo"], wait_task_stopped: false)).to eq true
-        expect(Wrapbox.logger).to have_received(:info).with(/Main Container Exited: #{task_arn}/)
+        expect(Wrapbox.logger).to have_received(:info).with(/Stop Task: #{task_arn}/)
+        expect(Wrapbox.logger).not_to have_received(:info).with(/Main Container Exited/)
+      end
+    end
+
+    context "when the task keeps running after the main container exits with 0" do
+      let(:responses) do
+        [
+          described_task(last_status: "RUNNING"),
+          described_task(last_status: "RUNNING", exit_code: 0),
+        ]
+      end
+
+      it "stops the task at the timeout" do
+        allow(ecs_client).to receive(:stop_task).and_call_original
+        expect { runner.run_cmd(["echo"], wait_task_stopped: false, timeout: 0.5) }.to raise_error(described_class::ExecutionTimeout)
+        expect(ecs_client).to have_received(:stop_task).with(hash_including(task: task_arn, reason: "process timeout"))
+      end
+    end
+
+    context "when EC2 instances are launched for the tasks" do
+      let(:runner) do
+        described_class.new(
+          cluster: "default",
+          region: "ap-northeast-1",
+          task_definition: { task_definition_name: "task_def:1", main_container_name: "main" },
+          launch_instances: { launch_template: { launch_template_name: "template" } },
+        )
+      end
+      let(:instance_manager) do
+        instance_double(
+          Wrapbox::Runner::Ecs::InstanceManager,
+          start_preparing_instances: nil,
+          pop_ec2_instance_id: "i-0123456789abcdef0",
+          terminate_instance: nil,
+          terminate_all_instances: nil,
+        )
+      end
+      let(:responses) do
+        [
+          described_task(last_status: "RUNNING"),
+          described_task(last_status: "DEPROVISIONING", exit_code: 0, stop_code: "EssentialContainerExited"),
+          described_task(last_status: "STOPPED", exit_code: 0, stop_code: "EssentialContainerExited"),
+        ]
+      end
+
+      before do
+        allow(Wrapbox::Runner::Ecs::InstanceManager).to receive(:new).and_return(instance_manager)
+      end
+
+      it "waits for STOPPED before terminating the instance even when wait_task_stopped is false" do
+        expect(runner.run_cmd(["echo"], wait_task_stopped: false)).to eq true
+        expect(Wrapbox.logger).to have_received(:info).with(/Stop Task: #{task_arn}/)
+        expect(instance_manager).to have_received(:terminate_instance).with("i-0123456789abcdef0")
+        expect(Wrapbox.logger).not_to have_received(:info).with(/Main Container Exited/)
       end
     end
 

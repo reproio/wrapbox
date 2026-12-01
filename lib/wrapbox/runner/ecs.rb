@@ -236,8 +236,11 @@ module Wrapbox
 
           @logger.info("#{log_prefix}Launch Task: #{task.task_arn}")
 
+          # A launched EC2 instance is terminated right after run_task returns, so the task must
+          # reach STOPPED before that to let ECS stop the remaining containers.
+          return_on_main_container_exit = !parameter.wait_task_stopped && @instance_manager.nil?
           described_task = wait_task_stopped(task.task_arn, parameter.timeout) do |t|
-            !parameter.wait_task_stopped && main_container_succeeded?(t)
+            return_on_main_container_exit && main_container_succeeded?(t)
           end
 
           if described_task.last_status == "STOPPED"
@@ -414,11 +417,13 @@ module Wrapbox
         raise ExecutionTimeout, "Task #{task_definition_name} is timeout. task=#{task_arn}, timeout=#{execution_timeout}"
       end
 
-      # Only a successful exit of the main container ends the wait early. Failures and
-      # interruptions wait for STOPPED so that stopped_reason is available for retries.
+      # Only a successful exit of the main container ends the wait early, and only while ECS is
+      # stopping the task because an essential container exited. Failures and interruptions wait
+      # for STOPPED so that stopped_reason is available for retries, and a task that ECS is not
+      # stopping is left to the execution timeout.
       def main_container_succeeded?(task)
         container = task.containers.find { |c| c.name == main_container_name }
-        container&.exit_code == 0 && (task.stop_code.nil? || task.stop_code == "EssentialContainerExited")
+        container&.exit_code == 0 && task.stop_code == "EssentialContainerExited"
       end
 
       def fetch_task_status(task_arn)
@@ -593,7 +598,7 @@ module Wrapbox
         method_option :launch_retry, type: :numeric
         method_option :execution_retry, type: :numeric
         method_option :max_retry_interval, type: :numeric
-        method_option :wait_task_stopped, type: :boolean, default: true, desc: "Wait until the ECS Task is STOPPED. With --no-wait-task-stopped, return as soon as the main container exits with code 0"
+        method_option :wait_task_stopped, type: :boolean, default: true, desc: "Wait until the ECS Task is STOPPED. With --no-wait-task-stopped, return as soon as the main container exits with code 0 and ECS starts stopping the task (ignored when launch_instances is configured)"
         method_option :ignore_signal, type: :boolean, default: false, desc: "Even if receive a signal (like TERM, INT, QUIT), ECS Tasks continue running"
         method_option :tags, type: :string, aliases: "-t", repeatable: true
         method_option :propagate_tags, type: :string, enum: ["TASK_DEFINITION", "SERVICE"]
