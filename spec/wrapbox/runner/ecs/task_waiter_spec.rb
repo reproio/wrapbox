@@ -104,5 +104,31 @@ describe Wrapbox::Runner::Ecs::TaskWaiter do
     end
 
     it { expect { waiter.wait_task_stopped(stopped_task_arn, timeout: 0.01) }.to raise_error(described_class::WaitTimeout) }
+
+    it "waits for a task whose failure was reported before the task was requested" do
+      stopped_task_th = start_thread { waiter.wait_task_stopped(stopped_task_arn, timeout: 5) }
+      # Let DescribeTasks report the failure of missing_task_arn while nobody waits for it
+      Timeout.timeout(10) { sleep 0.01 until ecs_client.api_requests.size >= 2 }
+
+      missing_task_th = start_thread { waiter.wait_task_stopped(missing_task_arn, timeout: 5) }
+      expect { missing_task_th.value }.to raise_error(described_class::TaskMissing)
+
+      ecs_client.stub_responses(:describe_tasks, {
+        tasks: [
+          { task_arn: stopped_task_arn, last_status: "STOPPED" },
+        ],
+        failures: [
+          { reason: "MISSING", arn: missing_task_arn.sub("/default", '') },
+        ]
+      })
+
+      expect(stopped_task_th.value.task_arn).to eq stopped_task_arn
+      expect(waiter.instance_variable_get(:@task_arn_to_described_result)).to be_empty
+    end
+
+    it "does not keep results of tasks that nobody waits for" do
+      expect { waiter.wait_task_stopped(missing_task_arn, timeout: 5) }.to raise_error(described_class::TaskMissing)
+      expect(waiter.instance_variable_get(:@task_arn_to_described_result)).to be_empty
+    end
   end
 end
